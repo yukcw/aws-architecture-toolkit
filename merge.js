@@ -46,7 +46,7 @@ function loadConfig(argv) {
   const toolkitRoot = new URL(".", import.meta.url).pathname;
   const root = process.env.AWS_ARCHITECTURE_ROOT
     ? resolve(process.env.AWS_ARCHITECTURE_ROOT)
-    : toolkitRoot;
+    : resolve(toolkitRoot, "../..");
   const configFile = argv[2] || join(root, "merge.config.json");
   const dotEnv = loadDotEnv(join(root, ".env"));
   const runtimeEnv = { ...dotEnv, ...process.env };
@@ -142,7 +142,7 @@ function main() {
   const toolkitRoot = new URL(".", import.meta.url).pathname;
   const ROOT = process.env.AWS_ARCHITECTURE_ROOT
     ? resolve(process.env.AWS_ARCHITECTURE_ROOT)
-    : toolkitRoot;
+    : resolve(toolkitRoot, "../..");
   const templatesDir = join(ROOT, config.templatesDir);
   const outputFile = join(ROOT, config.outputFile);
   const keptParams = new Set(config.keptParams);

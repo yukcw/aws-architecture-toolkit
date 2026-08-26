@@ -39,7 +39,7 @@ import { join, resolve } from "path";
 const TOOLKIT_ROOT = new URL(".", import.meta.url).pathname;
 const ROOT = process.env.AWS_ARCHITECTURE_ROOT
   ? resolve(process.env.AWS_ARCHITECTURE_ROOT)
-  : TOOLKIT_ROOT;
+  : resolve(TOOLKIT_ROOT, "../..");
 const IAC_DIR = join(ROOT, "aws-iac");
 const ENV_FILE = join(ROOT, ".env");
 const LAMBDA_FUNCTIONS_DIR = join(IAC_DIR, "lambda_functions");

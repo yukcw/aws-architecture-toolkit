@@ -37,7 +37,7 @@ import { parseLambdaManifest, parseLayerManifest } from "./yaml-helper.mjs";
 const TOOLKIT_ROOT = new URL(".", import.meta.url).pathname;
 const ROOT = process.env.AWS_ARCHITECTURE_ROOT
   ? resolve(process.env.AWS_ARCHITECTURE_ROOT)
-  : TOOLKIT_ROOT;
+  : resolve(TOOLKIT_ROOT, "../..");
 const LAMBDA_YAML = join(ROOT, "aws-iac/lambda.yaml");
 const LAYERS_YAML = join(ROOT, "aws-iac/layers.yaml");
 const ENV_FILE = join(ROOT, ".env");

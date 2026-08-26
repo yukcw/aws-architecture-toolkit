@@ -10,7 +10,7 @@ The toolkit contains only reusable scripts. A consuming project owns all account
 - `deploy.config.json`: project-specific Lambda deployment settings
 - `.env`: local AWS credentials and sync filters
 
-Run commands from the consuming project with `AWS_ARCHITECTURE_ROOT` set to that project root. This prevents sync output from modifying the submodule.
+When installed at `tools/aws-architecture`, commands automatically use the consuming project root (`../..` from the submodule). Set `AWS_ARCHITECTURE_ROOT` only for a nonstandard submodule location. This prevents sync output from modifying the submodule.
 
 ## End-to-end flow
 
@@ -21,7 +21,6 @@ Run commands from the consuming project with `AWS_ARCHITECTURE_ROOT` set to that
 ## Commands from a consuming project
 
 ```bash
-export AWS_ARCHITECTURE_ROOT="$PWD"
 node tools/aws-architecture/sync-from-aws.js --dry-run
 node tools/aws-architecture/sync-from-aws.js --type lambda --dry-run
 node tools/aws-architecture/sync-from-aws.js --type iam --iam-role-regex '(Lambda|Robot)' --dry-run

@@ -46,12 +46,11 @@ git submodule update --init --recursive
 From the consuming project root:
 
 ```bash
-export AWS_ARCHITECTURE_ROOT="$PWD"
 node tools/aws-architecture/sync-from-aws.js --dry-run
 node tools/aws-architecture/sync-from-aws.js
 ```
 
-The toolkit's `.gitignore` protects `.env` and `node_modules`; add those entries to the consuming project's existing `.gitignore` instead of replacing it. Track `aws-iac/` and the generated templates in the consuming project because they describe that project's account.
+When installed at `tools/aws-architecture`, commands automatically use the project root (`../..` from the submodule). Set `AWS_ARCHITECTURE_ROOT` only when the submodule is installed elsewhere. The toolkit's `.gitignore` protects `.env` and `node_modules`; add those entries to the consuming project's existing `.gitignore` instead of replacing it. Track `aws-iac/` and the generated templates in the consuming project because they describe that project's account.
 
 Edit the copied consuming-project `.env` with either an AWS profile or credentials:
 
@@ -67,7 +66,6 @@ Or use the `SITE_AWS_*` variables in the copied `.env.example` and [CLAUDE.md](C
 Only projects that need these workflows create their own `merge.config.json` and `deploy.config.json`. These files remain outside the submodule because they contain project and account choices.
 
 ```bash
-export AWS_ARCHITECTURE_ROOT="$PWD"
 node tools/aws-architecture/merge.js
 node tools/aws-architecture/deploy-lambda.js --dry-run
 ```
