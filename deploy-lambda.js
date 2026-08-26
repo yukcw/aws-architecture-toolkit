@@ -353,7 +353,7 @@ function deployFunction(fn) {
 
 function publishLayerFromZip(layerName, zipPath) {
   sh(
-    `aws lambda publish-layer-version --layer-name "${layerName}" --content "ZipFile=fileb://${zipPath}"`
+    `aws lambda publish-layer-version --layer-name "${layerName}" --zip-file "fileb://${zipPath}"`
   );
 }
 
