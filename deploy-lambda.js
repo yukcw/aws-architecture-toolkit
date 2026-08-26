@@ -1,0 +1,596 @@
+#!/usr/bin/env node
+/**
+ * deploy-lambda.js — Lambda function & layer diff + deploy script
+ *
+ * Compares local code against AWS $LATEST, then optionally commits and deploys.
+ *
+ * Usage:
+ *   node deploy-lambda.js                    # deploy after confirmation
+ *   node deploy-lambda.js --dry-run          # check diff only
+ *   node deploy-lambda.js --deploy           # deploy without prompt
+ *   node deploy-lambda.js --yes              # auto-confirm deploy
+ *   node deploy-lambda.js --commit           # git commit changed files
+ *   node deploy-lambda.js --commit --deploy  # commit then deploy
+ *   node deploy-lambda.js --function NAME    # scope to one function
+ *   node deploy-lambda.js --layer NAME       # scope to one layer
+ *   node deploy-lambda.js --all              # include layers (excluded by default)
+ *
+ * Environment:
+ *   Reads .env and supports standard AWS env vars / profile.
+ *   Optional SITE-prefixed vars are supported: SITE_AWS_ACCESS_KEY_ID,
+ *   SITE_AWS_SECRET_ACCESS_KEY, SITE_AWS_SESSION_TOKEN,
+ *   SITE_AWS_REGION / SITE_AWS_DEFAULT_REGION, SITE_AWS_PROFILE.
+ *   If SITE_AWS_ACCOUNT_ID is set, source AWS_* credentials are used to
+ *   assume a role in that account.
+ */
+
+import { readFileSync, existsSync, mkdirSync, rmSync } from "fs";
+import { execSync } from "child_process";
+import { tmpdir } from "os";
+import { dirname, join, relative, resolve } from "path";
+import { randomUUID } from "crypto";
+import readline from "readline";
+import { parseLambdaManifest, parseLayerManifest } from "./yaml-helper.mjs";
+
+// ── Config ──────────────────────────────────────────────────────────────────
+
+const TOOLKIT_ROOT = new URL(".", import.meta.url).pathname;
+const ROOT = process.env.AWS_ARCHITECTURE_ROOT
+  ? resolve(process.env.AWS_ARCHITECTURE_ROOT)
+  : TOOLKIT_ROOT;
+const LAMBDA_YAML = join(ROOT, "aws-iac/lambda.yaml");
+const LAYERS_YAML = join(ROOT, "aws-iac/layers.yaml");
+const ENV_FILE = join(ROOT, ".env");
+const DEPLOY_CONFIG = join(ROOT, "deploy.config.json");
+const LAMBDA_SOURCE_ROOT = dirname(LAMBDA_YAML);
+const LAYER_SOURCE_ROOT = dirname(LAYERS_YAML);
+
+// ── AWS credential setup ────────────────────────────────────────────────────
+
+function loadAwsEnv() {
+  const env = { ...process.env };
+
+  const parseEnvLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) return null;
+    const m = trimmed.match(/^([A-Z_][A-Z0-9_]*)=(.*)$/);
+    if (!m) return null;
+
+    let value = m[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    return { key: m[1], value };
+  };
+
+  if (existsSync(ENV_FILE)) {
+    for (const line of readFileSync(ENV_FILE, "utf8").split("\n")) {
+      const parsed = parseEnvLine(line);
+      if (parsed && env[parsed.key] == null) env[parsed.key] = parsed.value;
+    }
+  }
+
+  const assumeSiteRole = () => {
+    const accountId = env.SITE_AWS_ACCOUNT_ID?.trim();
+    if (!accountId || env.SITE_AWS_ACCESS_KEY_ID) return;
+
+    const roleArn = env.SITE_AWS_ROLE_ARN || `arn:aws:iam::${accountId}:role/${env.SITE_AWS_ROLE_NAME}`;
+    const sessionName = env.SITE_AWS_ROLE_SESSION_NAME || `site-deploy-${Date.now()}`;
+    const duration = env.SITE_AWS_ROLE_DURATION_SECONDS || "3600";
+    const externalIdArg = env.SITE_AWS_EXTERNAL_ID
+      ? ` --external-id "${env.SITE_AWS_EXTERNAL_ID}"`
+      : "";
+
+    const assumeCmd =
+      `aws sts assume-role --role-arn "${roleArn}"` +
+      ` --role-session-name "${sessionName}"` +
+      ` --duration-seconds ${duration}` +
+      `${externalIdArg} --output json`;
+
+    let response;
+    try {
+      response = execSync(assumeCmd, {
+        encoding: "utf8",
+        cwd: ROOT,
+        env,
+        maxBuffer: 10 * 1024 * 1024,
+      }).trim();
+    } catch (error) {
+      const firstLine = (error?.stderr || error?.message || "Failed to assume SITE role")
+        .toString()
+        .split("\n")[0];
+      throw new Error(`Unable to assume role for SITE_AWS_ACCOUNT_ID (${accountId}): ${firstLine}`, { cause: error });
+    }
+
+    const creds = JSON.parse(response).Credentials;
+    env.AWS_ACCESS_KEY_ID = creds.AccessKeyId;
+    env.AWS_SECRET_ACCESS_KEY = creds.SecretAccessKey;
+    env.AWS_SESSION_TOKEN = creds.SessionToken;
+    delete env.AWS_PROFILE;
+  };
+
+  if (env.SITE_AWS_ACCESS_KEY_ID) {
+    env.AWS_ACCESS_KEY_ID = env.SITE_AWS_ACCESS_KEY_ID;
+    env.AWS_SECRET_ACCESS_KEY = env.SITE_AWS_SECRET_ACCESS_KEY || "";
+    if (env.SITE_AWS_SESSION_TOKEN) {
+      env.AWS_SESSION_TOKEN = env.SITE_AWS_SESSION_TOKEN;
+    } else {
+      delete env.AWS_SESSION_TOKEN;
+    }
+    if (env.SITE_AWS_PROFILE) {
+      env.AWS_PROFILE = env.SITE_AWS_PROFILE;
+    } else {
+      delete env.AWS_PROFILE;
+    }
+    env.AWS_DEFAULT_REGION =
+      env.SITE_AWS_DEFAULT_REGION || env.SITE_AWS_REGION || env.AWS_DEFAULT_REGION || env.AWS_REGION;
+  } else if (!env.AWS_PROFILE && env.SITE_AWS_PROFILE) {
+    env.AWS_PROFILE = env.SITE_AWS_PROFILE;
+    if (!env.AWS_DEFAULT_REGION) {
+      env.AWS_DEFAULT_REGION = env.SITE_AWS_DEFAULT_REGION || env.SITE_AWS_REGION || env.AWS_REGION;
+    }
+  }
+
+  assumeSiteRole();
+
+  if (env.SITE_AWS_ACCOUNT_ID) {
+    env.AWS_DEFAULT_REGION =
+      env.SITE_AWS_DEFAULT_REGION || env.SITE_AWS_REGION || env.AWS_DEFAULT_REGION || env.AWS_REGION;
+  }
+
+  if (!env.AWS_DEFAULT_REGION && env.AWS_REGION) {
+    env.AWS_DEFAULT_REGION = env.AWS_REGION;
+  }
+
+  return env;
+}
+
+const awsEnv = loadAwsEnv();
+
+// ── Shell helper ────────────────────────────────────────────────────────────
+
+function sh(cmd, opts = {}) {
+  return execSync(cmd, {
+    encoding: "utf8",
+    cwd: ROOT,
+    env: awsEnv,
+    maxBuffer: 50 * 1024 * 1024,
+    ...opts,
+  }).trim();
+}
+
+function shAllowDiffExit(cmd, opts = {}) {
+  try {
+    return execSync(cmd, {
+      encoding: "utf8",
+      cwd: ROOT,
+      env: awsEnv,
+      maxBuffer: 50 * 1024 * 1024,
+      ...opts,
+    });
+  } catch (error) {
+    if (error?.status === 1 && typeof error?.stdout === "string") return error.stdout;
+    throw error;
+  }
+}
+
+function shellQuote(value) {
+  return `"${String(value).replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+function verboseLog(message) {
+  if (VERBOSE) console.log(`[verbose] ${message}`);
+}
+
+function sampleFiles(files, limit = 8) {
+  if (!files.length) return "none";
+  const sample = files.slice(0, limit).join(", ");
+  return files.length > limit ? `${sample}, ...` : sample;
+}
+
+// ── Deploy config ───────────────────────────────────────────────────────────
+
+function loadDeployConfig() {
+  if (!existsSync(DEPLOY_CONFIG)) {
+    return {
+      s3Bucket: `${process.env.SITE_AWS_ACCOUNT_ID}-lambda-code`,
+      s3Prefix: "lambda-functions",
+      layerStrategy: "download",
+    };
+  }
+  return JSON.parse(readFileSync(DEPLOY_CONFIG, "utf8"));
+}
+
+// ── Comparison ──────────────────────────────────────────────────────────────
+
+function listSourceFiles(dir) {
+  return sh(`find "${dir}" -type f -not -path "*/node_modules/*" -not -name "*.zip" -not -name ".DS_Store"`)
+    .split("\n")
+    .filter(Boolean);
+}
+
+function diffDirs(localDir, awsDir) {
+  const localFiles = new Map();
+  for (const f of listSourceFiles(localDir)) localFiles.set(relative(localDir, f), f);
+  const awsFiles = new Map();
+  for (const f of listSourceFiles(awsDir)) awsFiles.set(relative(awsDir, f), f);
+
+  verboseLog(`Comparing local directory ${localDir}`);
+  verboseLog(`Comparing AWS directory ${awsDir}`);
+  verboseLog(`Local files (${localFiles.size}): ${sampleFiles([...localFiles.keys()])}`);
+  verboseLog(`AWS files (${awsFiles.size}): ${sampleFiles([...awsFiles.keys()])}`);
+
+  const added = [], removed = [], modified = [];
+  for (const [rel, abs] of localFiles) {
+    if (!awsFiles.has(rel)) added.push(rel);
+    else if (readFileSync(abs, "utf8") !== readFileSync(awsFiles.get(rel), "utf8")) modified.push(rel);
+  }
+  for (const rel of awsFiles.keys()) {
+    if (!localFiles.has(rel)) removed.push(rel);
+  }
+
+  verboseLog(`Diff added (${added.length}): ${sampleFiles(added)}`);
+  verboseLog(`Diff removed (${removed.length}): ${sampleFiles(removed)}`);
+  verboseLog(`Diff modified (${modified.length}): ${sampleFiles(modified)}`);
+
+  return { added, removed, modified };
+}
+
+function diffSummary(name, diff) {
+  const parts = [];
+  if (diff.added.length) parts.push(`+${diff.added.length}`);
+  if (diff.removed.length) parts.push(`-${diff.removed.length}`);
+  if (diff.modified.length) parts.push(`~${diff.modified.length}`);
+  if (!parts.length) return `  ${name}: No changes`;
+  const sample = [...diff.added.slice(0, 2), ...diff.modified.slice(0, 2)].join(", ");
+  return `  ${name}: ${parts.join(", ")} (${sample})`;
+}
+
+function printLineDiffs(title, diff, localDir, awsDir) {
+  const ordered = [
+    ...diff.added.map((rel) => ({ rel, type: "added" })),
+    ...diff.removed.map((rel) => ({ rel, type: "removed" })),
+    ...diff.modified.map((rel) => ({ rel, type: "modified" })),
+  ];
+
+  if (!ordered.length) return;
+
+  console.log(`\n  ${title} line diff:`);
+
+  for (const item of ordered) {
+    const localFile = join(localDir, item.rel);
+    const awsFile = join(awsDir, item.rel);
+
+    const oldPath = item.type === "added" ? "/dev/null" : awsFile;
+    const newPath = item.type === "removed" ? "/dev/null" : localFile;
+
+    const patch = shAllowDiffExit(
+      `git --no-pager diff --no-index --color=always --src-prefix=a/ --dst-prefix=b/ -- ${shellQuote(oldPath)} ${shellQuote(newPath)}`
+    ).trim();
+
+    if (patch) {
+      console.log(`\n  [${item.type}] ${item.rel}`);
+      console.log(patch);
+    }
+  }
+}
+
+function confirmPrompt(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(question, (answer) => {
+      rl.close();
+      const normalized = answer.trim().toLowerCase();
+      resolve(normalized === "y" || normalized === "yes");
+    });
+  });
+}
+
+function downloadLambdaCode(functionName, targetDir) {
+  mkdirSync(targetDir, { recursive: true });
+  verboseLog(`Resolving Lambda code location for ${functionName}`);
+  const url = sh(
+    `aws lambda get-function --function-name "${functionName}" --query "Code.Location" --output text`
+  );
+  const zipPath = join(targetDir, "code.zip");
+  verboseLog(`Downloading Lambda zip to ${zipPath}`);
+  sh(`curl -sL -o "${zipPath}" "${url}"`);
+  const zipEntries = sh(`unzip -Z1 "${zipPath}"`).split("\n").filter(Boolean);
+  verboseLog(`Zip entries (${zipEntries.length}): ${sampleFiles(zipEntries)}`);
+  sh(`unzip -qo "${zipPath}" -d "${targetDir}"`);
+  const extractedFiles = listSourceFiles(targetDir).map((file) => relative(targetDir, file));
+  verboseLog(`Extracted files (${extractedFiles.length}): ${sampleFiles(extractedFiles)}`);
+  rmSync(zipPath);
+}
+
+function downloadLayerCode(layerName, version, targetDir) {
+  mkdirSync(targetDir, { recursive: true });
+  const region = awsEnv.AWS_DEFAULT_REGION || "ap-east-1";
+  const arn = `arn:aws:lambda:${region}:869935065434:layer:${layerName}:${version}`;
+  verboseLog(`Resolving layer code location for ${layerName}:${version}`);
+  const url = sh(
+    `aws lambda get-layer-version-by-arn --arn "${arn}" --query "Content.Location" --output text`
+  );
+  const zipPath = join(targetDir, "layer.zip");
+  verboseLog(`Downloading layer zip to ${zipPath}`);
+  sh(`curl -sL -o "${zipPath}" "${url}"`);
+  const zipEntries = sh(`unzip -Z1 "${zipPath}"`).split("\n").filter(Boolean);
+  verboseLog(`Layer zip entries (${zipEntries.length}): ${sampleFiles(zipEntries)}`);
+  sh(`unzip -qo "${zipPath}" -d "${targetDir}"`);
+  const extractedFiles = listSourceFiles(targetDir).map((file) => relative(targetDir, file));
+  verboseLog(`Extracted layer files (${extractedFiles.length}): ${sampleFiles(extractedFiles)}`);
+  rmSync(zipPath);
+}
+
+function getLatestLayerVersion(layerName) {
+  const raw = sh(
+    `aws lambda list-layer-versions --layer-name "${layerName}" --query "LayerVersions[0].Version" --output text 2>/dev/null || echo "none"`
+  );
+  return raw === "none" ? null : parseInt(raw, 10);
+}
+
+// ── Deploy ──────────────────────────────────────────────────────────────────
+
+function zipDir(sourceDir) {
+  const zipPath = join(tmpdir(), `${randomUUID()}.zip`);
+  sh(`cd "${sourceDir}" && zip -rq "${zipPath}" .`);
+  return zipPath;
+}
+
+function deployFunction(fn) {
+  console.log(`  Deploying ${fn.functionName}...`);
+  const zipPath = zipDir(fn.sourcePath);
+  // Use direct zip upload to avoid S3 bucket dependency for function code deploys.
+  sh(
+    `aws lambda update-function-code --function-name "${fn.functionName}" --zip-file "fileb://${zipPath}" --publish`
+  );
+  rmSync(zipPath);
+  console.log(`  ${fn.functionName} deployed ✓`);
+}
+
+function publishLayerFromZip(layerName, zipPath) {
+  sh(
+    `aws lambda publish-layer-version --layer-name "${layerName}" --content "ZipFile=fileb://${zipPath}"`
+  );
+}
+
+function deployLayer(layer, strategy) {
+  console.log(`  Deploying ${layer.layerName}...`);
+
+  if (strategy === "download") {
+    const ver = getLatestLayerVersion(layer.layerName);
+    if (ver) {
+      const tmpDir = join(tmpdir(), `layer-${randomUUID()}`);
+      downloadLayerCode(layer.layerName, ver, tmpDir);
+      const zipPath = join(tmpdir(), `${layer.layerName}.zip`);
+      sh(`cd "${tmpDir}" && zip -rq "${zipPath}" .`);
+      publishLayerFromZip(layer.layerName, zipPath);
+      rmSync(zipPath);
+      rmSync(tmpDir, { recursive: true });
+      console.log(`  ${layer.layerName} deployed (downloaded from AWS) ✓`);
+      return;
+    }
+  }
+
+  if (strategy === "docker") {
+    const nodejsDir = join(layer.sourcePath, "nodejs");
+    const installDir = existsSync(nodejsDir) ? nodejsDir : layer.sourcePath;
+    sh(
+      `docker run --rm -v "${installDir}:/work" -w /work node:22-alpine sh -c "npm install --production"`
+    );
+  } else {
+    const nodejsDir = join(layer.sourcePath, "nodejs");
+    const installDir = existsSync(nodejsDir) ? nodejsDir : layer.sourcePath;
+    sh(`cd "${installDir}" && npm install --production`);
+  }
+
+  const zipPath = zipDir(layer.sourcePath);
+  publishLayerFromZip(layer.layerName, zipPath);
+  rmSync(zipPath);
+  console.log(`  ${layer.layerName} deployed (built locally) ✓`);
+}
+
+// ── Args ────────────────────────────────────────────────────────────────────
+
+const args = process.argv.slice(2);
+const DRY_RUN = args.includes("--dry-run");
+const COMMIT = args.includes("--commit");
+const ASSUME_YES = args.includes("--yes") || args.includes("-y");
+const SHOW_LAYERS = args.includes("--all");
+const VERBOSE = args.includes("--verbose");
+
+function readArgValue(flag) {
+  const equalsArg = args.find((arg) => arg.startsWith(`${flag}=`));
+  if (equalsArg) return equalsArg.slice(flag.length + 1);
+
+  const flagIndex = args.indexOf(flag);
+  if (flagIndex === -1) return undefined;
+  const value = args[flagIndex + 1];
+  return value && !value.startsWith("--") ? value : undefined;
+}
+
+const FN_FILTER = readArgValue("--function");
+const LAYER_FILTER = readArgValue("--layer");
+const NO_ARGS = args.length === 0;
+
+if (DRY_RUN && args.includes("--deploy")) {
+  console.error("Use either --dry-run or --deploy, not both.");
+  process.exit(1);
+}
+
+if (args.includes("--help") || args.includes("-h")) {
+  console.log(`
+Lambda & Layer Deploy Script
+
+Usage:
+  node deploy-lambda.js                    # deploy after confirmation
+  node deploy-lambda.js --dry-run          # check diff (functions only)
+  node deploy-lambda.js --deploy           # deploy without prompt
+  node deploy-lambda.js --yes              # auto-confirm deploy prompt
+  node deploy-lambda.js --commit           # git commit changed files
+  node deploy-lambda.js --commit --deploy  # commit then deploy
+  node deploy-lambda.js --function NAME    # scope to one function
+  node deploy-lambda.js --layer NAME       # scope to one layer
+  node deploy-lambda.js --all              # include layers in diff check
+
+Options:
+  --commit    Git commit changed files before deploy
+  --dry-run   Compare local vs AWS without deploying
+  --deploy    Deploy without interactive confirmation
+  --yes, -y   Assume yes for deploy confirmation prompt
+  --all       Include layers in diff (default: functions only)
+  --function  Scope to a single Lambda function by logical ID or name
+  --layer     Scope to a single layer by logical ID or name
+  --verbose   Show download, unzip, and diff details
+  --help      Show this help
+
+Environment:
+  Reads .env and standard AWS env vars / profile.
+  Optional: SITE_AWS_* vars map into AWS_*.
+  If SITE_AWS_ACCOUNT_ID is set, source AWS_* credentials assume role in that account.
+`);
+  process.exit(0);
+}
+
+// ── Main ────────────────────────────────────────────────────────────────────
+
+const config = loadDeployConfig();
+
+// Lambda functions
+console.log("\n=== Lambda Functions ===\n");
+const rawFunctions = parseLambdaManifest(LAMBDA_YAML);
+const functions = {};
+for (const [name, info] of Object.entries(rawFunctions)) {
+  functions[name] = { ...info, sourcePath: join(LAMBDA_SOURCE_ROOT, info.sourcePath) };
+}
+const fnKeys = FN_FILTER
+  ? Object.keys(functions).filter((n) => functions[n].functionName === FN_FILTER || n === FN_FILTER)
+  : LAYER_FILTER
+    ? []
+    : Object.keys(functions);
+
+const changedFns = [];
+for (const name of fnKeys) {
+  const fn = functions[name];
+  if (!existsSync(fn.sourcePath)) {
+    console.log(`  ${name}: Source not found`);
+    continue;
+  }
+
+  const tmpDir = join(tmpdir(), `aws-${name}-${randomUUID()}`);
+  try {
+    downloadLambdaCode(fn.functionName, tmpDir);
+    const diff = diffDirs(fn.sourcePath, tmpDir);
+    console.log(diffSummary(fn.functionName, diff));
+    if (diff.added.length || diff.removed.length || diff.modified.length) {
+      printLineDiffs(fn.functionName, diff, fn.sourcePath, tmpDir);
+      changedFns.push({ name, fn, diff });
+    }
+  } catch (e) {
+    console.log(`  ${fn.functionName}: Failed (${e.message.split("\n")[0]})`);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// Lambda layers (opt-in)
+let changedLayers = [];
+if (SHOW_LAYERS || LAYER_FILTER) {
+  console.log("\n=== Lambda Layers ===\n");
+  const rawLayers = parseLayerManifest(LAYERS_YAML);
+  const layers = {};
+  for (const [name, info] of Object.entries(rawLayers)) {
+    layers[name] = { ...info, sourcePath: join(LAYER_SOURCE_ROOT, info.sourcePath) };
+  }
+  const layerKeys = LAYER_FILTER
+    ? Object.keys(layers).filter((n) => layers[n].layerName === LAYER_FILTER || n === LAYER_FILTER)
+    : Object.keys(layers);
+
+  for (const name of layerKeys) {
+    const layer = layers[name];
+    const ver = getLatestLayerVersion(layer.layerName);
+    if (!ver) {
+      console.log(`  ${layer.layerName}: Not found in AWS`);
+      changedLayers.push({ name, layer, isNew: true });
+      continue;
+    }
+
+    const tmpDir = join(tmpdir(), `aws-layer-${name}-${randomUUID()}`);
+    try {
+      downloadLayerCode(layer.layerName, ver, tmpDir);
+      const diff = diffDirs(layer.sourcePath, tmpDir);
+      console.log(diffSummary(layer.layerName, diff));
+      if (diff.added.length || diff.removed.length || diff.modified.length) {
+        printLineDiffs(layer.layerName, diff, layer.sourcePath, tmpDir);
+        changedLayers.push({ name, layer, diff, version: ver });
+      }
+    } catch (e) {
+      console.log(`  ${layer.layerName}: Failed (${e.message.split("\n")[0]})`);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+}
+
+// Summary
+console.log("\n=== Summary ===\n");
+console.log(`Functions changed: ${changedFns.length}`);
+console.log(`Layers changed: ${changedLayers.length}`);
+
+if (!changedFns.length && !changedLayers.length) {
+  console.log("\nNo changes to deploy.");
+  process.exit(0);
+}
+
+// Commit
+if (COMMIT) {
+  console.log("\n=== Committing ===\n");
+  const paths = [
+    ...changedFns.map((c) => c.fn.sourcePath),
+    ...changedLayers.map((c) => c.layer.sourcePath),
+  ].map((p) => `"${p}"`).join(" ");
+
+  try {
+    sh(`git add ${paths}`);
+    const status = sh("git status --short");
+    if (status) {
+      const names = [...changedFns.map((c) => c.name), ...changedLayers.map((c) => c.name)].join(", ");
+      sh(`git commit -m "Update Lambda code: ${names}"`);
+      console.log("Changes committed ✓");
+    } else {
+      console.log("No changes to commit.");
+    }
+  } catch (e) {
+    console.error(`Commit failed: ${e.message}`);
+    process.exit(1);
+  }
+}
+
+// Deploy
+if (DRY_RUN) {
+  console.log("\nDry run complete.");
+  process.exit(0);
+}
+
+if (!ASSUME_YES && !args.includes("--deploy")) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    console.error("Refusing deploy without confirmation in non-interactive mode. Use --deploy, --yes, or --dry-run.");
+    process.exit(1);
+  }
+  const scope = NO_ARGS ? "all detected changes" : "detected changes for the current filters";
+  const confirmed = await confirmPrompt(`\nDeploy ${scope} to AWS? [y/N] `);
+  if (!confirmed) {
+    console.log("Deploy canceled.");
+    process.exit(0);
+  }
+}
+
+console.log("\n=== Deploying ===\n");
+
+for (const { fn } of changedFns) deployFunction(fn);
+for (const { layer } of changedLayers) deployLayer(layer, config.layerStrategy || "download");
+
+console.log("\nDeploy complete ✓");

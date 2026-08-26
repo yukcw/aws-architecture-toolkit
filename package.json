@@ -1,0 +1,16 @@
+{
+  "name": "aws-architecture-toolkit",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "sync": "node sync-from-aws.js",
+    "merge": "node merge.js",
+    "deploy": "node deploy-lambda.js",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.5.0",
+    "globals": "^17.7.0"
+  }
+}
