@@ -8,6 +8,65 @@
 
 import { readFileSync } from "fs";
 
+function cleanScalar(value) {
+  if (value == null) return null;
+  return String(value).trim().replace(/^["']|["']$/g, "");
+}
+
+function findResourceBlock(resourcesText, resourceName) {
+  const lines = resourcesText.split("\n");
+  const start = lines.findIndex((line) => line.match(new RegExp(`^ {2}${resourceName}:\\s*$`)));
+  if (start === -1) return [];
+
+  let end = lines.length;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    if (lines[index].match(/^ {2}[A-Za-z][A-Za-z0-9]+:\s*$/)) {
+      end = index;
+      break;
+    }
+  }
+  return lines.slice(start, end);
+}
+
+function getIndentedScalar(lines, prop) {
+  const line = lines.find((entry) => entry.match(new RegExp(`^\\s+${prop}:\\s*.+$`)));
+  return line ? cleanScalar(getProp(line, prop)) : null;
+}
+
+function getIndentedList(lines, prop) {
+  const start = lines.findIndex((line) => line.match(new RegExp(`^\\s+${prop}:\\s*$`)));
+  if (start === -1) return [];
+  const baseIndent = lines[start].match(/^\s*/)[0].length;
+  const values = [];
+
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    const indent = line.match(/^\s*/)[0].length;
+    if (indent <= baseIndent) break;
+    const item = line.match(/^\s*-\s*(.+)$/);
+    if (item) values.push(cleanScalar(item[1]));
+  }
+  return values;
+}
+
+function getEnvironmentVariables(lines) {
+  const start = lines.findIndex((line) => line.match(/^\s+Variables:\s*$/));
+  if (start === -1) return null;
+  const baseIndent = lines[start].match(/^\s*/)[0].length;
+  const variables = {};
+
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    const indent = line.match(/^\s*/)[0].length;
+    if (indent <= baseIndent) break;
+    const match = line.match(/^\s+([A-Za-z_][A-Za-z0-9_]*):\s*(.+)$/);
+    if (match) variables[match[1]] = cleanScalar(match[2]);
+  }
+  return Object.keys(variables).length ? variables : null;
+}
+
 // Extract text between a top-level key and the next top-level key (or EOF).
 // Top-level keys start at column 0 with no leading whitespace.
 export function extractBlock(text, key) {
@@ -102,11 +161,20 @@ export function parseLambdaManifest(filePath) {
   const result = {};
   for (const [name, info] of Object.entries(fns)) {
     if (info._type === "AWS::Lambda::Function" && info._sourcePath) {
+      const resourceLines = findResourceBlock(resourcesText, name);
       result[name] = {
         logicalId: name,
         functionName: info._functionName || name,
         sourcePath: info._sourcePath,
-        runtime: info._runtime,
+        runtime: cleanScalar(info._runtime),
+        handler: getIndentedScalar(resourceLines, "Handler"),
+        role: getIndentedScalar(resourceLines, "Role"),
+        memorySize: getIndentedScalar(resourceLines, "MemorySize"),
+        timeout: getIndentedScalar(resourceLines, "Timeout"),
+        architectures: getIndentedList(resourceLines, "Architectures"),
+        layers: getIndentedList(resourceLines, "Layers"),
+        tracingMode: getIndentedScalar(resourceLines, "Mode"),
+        environmentVariables: getEnvironmentVariables(resourceLines),
       };
     }
   }

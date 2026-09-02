@@ -24,7 +24,7 @@
  *   assume a role in that account.
  */
 
-import { readFileSync, existsSync, mkdirSync, rmSync } from "fs";
+import { readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { execSync } from "child_process";
 import { tmpdir } from "os";
 import { dirname, join, relative, resolve } from "path";
@@ -44,6 +44,21 @@ const ENV_FILE = join(ROOT, ".env");
 const DEPLOY_CONFIG = join(ROOT, "deploy.config.json");
 const LAMBDA_SOURCE_ROOT = dirname(LAMBDA_YAML);
 const LAYER_SOURCE_ROOT = dirname(LAYERS_YAML);
+const earlyArgs = process.argv.slice(2);
+
+function readArgValueFrom(argsList, flag) {
+  const equalsArg = argsList.find((arg) => arg.startsWith(`${flag}=`));
+  if (equalsArg) return equalsArg.slice(flag.length + 1);
+
+  const flagIndex = argsList.indexOf(flag);
+  if (flagIndex === -1) return undefined;
+  const value = argsList[flagIndex + 1];
+  return value && !value.startsWith("--") ? value : undefined;
+}
+
+const EARLY_DRY_RUN = earlyArgs.includes("--dry-run");
+const EARLY_DELETE_FUNCTION = readArgValueFrom(earlyArgs, "--delete-function");
+const EARLY_DELETE_LAYER = readArgValueFrom(earlyArgs, "--delete-layer");
 
 // ── AWS credential setup ────────────────────────────────────────────────────
 
@@ -73,6 +88,10 @@ function loadAwsEnv() {
     }
   }
 
+  if (EARLY_DRY_RUN && (EARLY_DELETE_FUNCTION || EARLY_DELETE_LAYER)) {
+    return env;
+  }
+
   const assumeSiteRole = () => {
     const accountId = env.SITE_AWS_ACCOUNT_ID?.trim();
     if (!accountId || env.SITE_AWS_ACCESS_KEY_ID) return;
@@ -88,7 +107,7 @@ function loadAwsEnv() {
       `aws sts assume-role --role-arn "${roleArn}"` +
       ` --role-session-name "${sessionName}"` +
       ` --duration-seconds ${duration}` +
-      `${externalIdArg} --output json`;
+      `${externalIdArg} --output json 2>/dev/null`;
 
     let response;
     try {
@@ -157,6 +176,7 @@ function sh(cmd, opts = {}) {
     encoding: "utf8",
     cwd: ROOT,
     env: awsEnv,
+    stdio: ["pipe", "pipe", "pipe"],
     maxBuffer: 50 * 1024 * 1024,
     ...opts,
   }).trim();
@@ -189,6 +209,11 @@ function sampleFiles(files, limit = 8) {
   if (!files.length) return "none";
   const sample = files.slice(0, limit).join(", ");
   return files.length > limit ? `${sample}, ...` : sample;
+}
+
+function isResourceNotFound(error) {
+  const message = `${error?.stderr || ""}\n${error?.message || ""}`;
+  return message.includes("ResourceNotFoundException") || message.includes("ResourceNotFound");
 }
 
 // ── Deploy config ───────────────────────────────────────────────────────────
@@ -308,11 +333,9 @@ function downloadLambdaCode(functionName, targetDir) {
 
 function downloadLayerCode(layerName, version, targetDir) {
   mkdirSync(targetDir, { recursive: true });
-  const region = awsEnv.AWS_DEFAULT_REGION || "ap-east-1";
-  const arn = `arn:aws:lambda:${region}:869935065434:layer:${layerName}:${version}`;
   verboseLog(`Resolving layer code location for ${layerName}:${version}`);
   const url = sh(
-    `aws lambda get-layer-version-by-arn --arn "${arn}" --query "Content.Location" --output text`
+    `aws lambda get-layer-version --layer-name "${layerName}" --version-number "${version}" --query "Content.Location" --output text`
   );
   const zipPath = join(targetDir, "layer.zip");
   verboseLog(`Downloading layer zip to ${zipPath}`);
@@ -332,6 +355,12 @@ function getLatestLayerVersion(layerName) {
   return raw === "none" ? null : parseInt(raw, 10);
 }
 
+function layerNameFromArn(layerArn) {
+  const parts = layerArn.split(":");
+  const layerMarkerIndex = parts.indexOf("layer");
+  return layerMarkerIndex >= 0 ? parts[layerMarkerIndex + 1] : null;
+}
+
 // ── Deploy ──────────────────────────────────────────────────────────────────
 
 function zipDir(sourceDir) {
@@ -340,21 +369,88 @@ function zipDir(sourceDir) {
   return zipPath;
 }
 
-function deployFunction(fn) {
+function packageFunction(fn) {
+  const packageJsonPath = join(fn.sourcePath, "package.json");
+  if (!existsSync(packageJsonPath)) return zipDir(fn.sourcePath);
+
+  const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8"));
+  if (!packageJson.scripts?.["package:function"]) return zipDir(fn.sourcePath);
+
+  sh(`cd "${fn.sourcePath}" && npm run package:function`);
+  const artifactPath = sh(`find "${join(fn.sourcePath, "dist")}" -maxdepth 1 -type f -name "*.zip" -print | head -n 1`);
+  if (!artifactPath) {
+    throw new Error(`Expected package:function to create a zip artifact under ${join(fn.sourcePath, "dist")}`);
+  }
+  return artifactPath;
+}
+
+function writeJsonTemp(prefix, value) {
+  const path = join(tmpdir(), `${prefix}-${randomUUID()}.json`);
+  writeFileSync(path, JSON.stringify(value));
+  return path;
+}
+
+function withUpdatedLayerArns(fn, publishedLayers) {
+  if (!fn.layers?.length || !publishedLayers.size) return fn;
+  return {
+    ...fn,
+    layers: fn.layers.map((arn) => {
+      for (const [layerName, layerArn] of publishedLayers) {
+        if (arn.includes(`:layer:${layerName}:`)) return layerArn;
+      }
+      return arn;
+    }),
+  };
+}
+
+function createFunction(fn, zipPath) {
+  const args = [
+    `--function-name ${shellQuote(fn.functionName)}`,
+    `--runtime ${shellQuote(fn.runtime)}`,
+    `--role ${shellQuote(fn.role)}`,
+    `--handler ${shellQuote(fn.handler)}`,
+    `--zip-file ${shellQuote(`fileb://${zipPath}`)}`,
+    "--publish",
+  ];
+
+  if (fn.memorySize) args.push(`--memory-size ${fn.memorySize}`);
+  if (fn.timeout) args.push(`--timeout ${fn.timeout}`);
+  if (fn.architectures?.length) args.push(`--architectures ${fn.architectures.map(shellQuote).join(" ")}`);
+  if (fn.layers?.length) args.push(`--layers ${fn.layers.map(shellQuote).join(" ")}`);
+  if (fn.tracingMode) args.push(`--tracing-config ${shellQuote(`Mode=${fn.tracingMode}`)}`);
+
+  let envPath = null;
+  try {
+    if (fn.environmentVariables) {
+      envPath = writeJsonTemp("lambda-env", { Variables: fn.environmentVariables });
+      args.push(`--environment ${shellQuote(`file://${envPath}`)}`);
+    }
+    sh(`aws lambda create-function ${args.join(" ")}`);
+  } finally {
+    if (envPath) rmSync(envPath, { force: true });
+  }
+}
+
+function deployFunction(fn, publishedLayers = new Map()) {
+  const deployFn = withUpdatedLayerArns(fn, publishedLayers);
   console.log(`  Deploying ${fn.functionName}...`);
-  const zipPath = zipDir(fn.sourcePath);
-  // Use direct zip upload to avoid S3 bucket dependency for function code deploys.
-  sh(
-    `aws lambda update-function-code --function-name "${fn.functionName}" --zip-file "fileb://${zipPath}" --publish`
-  );
-  rmSync(zipPath);
+  const zipPath = packageFunction(deployFn);
+  try {
+    sh(
+      `aws lambda update-function-code --function-name "${deployFn.functionName}" --zip-file "fileb://${zipPath}" --publish`
+    );
+  } catch (error) {
+    if (!isResourceNotFound(error)) throw error;
+    createFunction(deployFn, zipPath);
+  }
+  if (zipPath.startsWith(tmpdir())) rmSync(zipPath, { force: true });
   console.log(`  ${fn.functionName} deployed ✓`);
 }
 
 function publishLayerFromZip(layerName, zipPath) {
-  sh(
-    `aws lambda publish-layer-version --layer-name "${layerName}" --zip-file "fileb://${zipPath}"`
-  );
+  return JSON.parse(sh(
+    `aws lambda publish-layer-version --layer-name "${layerName}" --zip-file "fileb://${zipPath}" --output json`
+  )).LayerVersionArn;
 }
 
 function deployLayer(layer, strategy) {
@@ -367,11 +463,11 @@ function deployLayer(layer, strategy) {
       downloadLayerCode(layer.layerName, ver, tmpDir);
       const zipPath = join(tmpdir(), `${layer.layerName}.zip`);
       sh(`cd "${tmpDir}" && zip -rq "${zipPath}" .`);
-      publishLayerFromZip(layer.layerName, zipPath);
+      const layerVersionArn = publishLayerFromZip(layer.layerName, zipPath);
       rmSync(zipPath);
       rmSync(tmpDir, { recursive: true });
       console.log(`  ${layer.layerName} deployed (downloaded from AWS) ✓`);
-      return;
+      return layerVersionArn;
     }
   }
 
@@ -384,13 +480,68 @@ function deployLayer(layer, strategy) {
   } else {
     const nodejsDir = join(layer.sourcePath, "nodejs");
     const installDir = existsSync(nodejsDir) ? nodejsDir : layer.sourcePath;
-    sh(`cd "${installDir}" && npm install --production`);
+    const installCommand = existsSync(join(installDir, "package-lock.json"))
+      ? "npm ci --omit=dev"
+      : "npm install --production";
+    sh(`cd "${installDir}" && ${installCommand}`);
   }
 
   const zipPath = zipDir(layer.sourcePath);
-  publishLayerFromZip(layer.layerName, zipPath);
+  const layerVersionArn = publishLayerFromZip(layer.layerName, zipPath);
   rmSync(zipPath);
   console.log(`  ${layer.layerName} deployed (built locally) ✓`);
+  return layerVersionArn;
+}
+
+function replaceFunctionLayers(functions, publishedLayers) {
+  if (!publishedLayers.size) return;
+
+  for (const fn of Object.values(functions)) {
+    if (!fn.layers?.some((arn) => [...publishedLayers.keys()].some((layerName) => arn.includes(`:layer:${layerName}:`)))) {
+      continue;
+    }
+
+    const layerArns = withUpdatedLayerArns(fn, publishedLayers).layers;
+    try {
+      sh(
+        `aws lambda update-function-configuration --function-name "${fn.functionName}" --layers ${layerArns.map(shellQuote).join(" ")}`
+      );
+      console.log(`  ${fn.functionName} layer configuration updated ✓`);
+    } catch (error) {
+      if (!isResourceNotFound(error)) throw error;
+    }
+  }
+}
+
+function deleteFunction(functionName) {
+  console.log(`  Deleting function ${functionName}...`);
+  try {
+    sh(`aws lambda delete-function --function-name ${shellQuote(functionName)} 2>/dev/null`);
+    console.log(`  ${functionName} deleted ✓`);
+  } catch (error) {
+    if (isResourceNotFound(error)) {
+      console.log(`  ${functionName}: Already deleted`);
+      return;
+    }
+    throw error;
+  }
+}
+
+function deleteLayerVersions(layerName) {
+  console.log(`  Deleting layer ${layerName} versions...`);
+  const versions = sh(
+    `aws lambda list-layer-versions --layer-name ${shellQuote(layerName)} --query "LayerVersions[].Version" --output text 2>/dev/null || true`
+  ).split(/\s+/).filter(Boolean);
+
+  if (!versions.length || versions[0] === "None") {
+    console.log(`  ${layerName}: Already deleted`);
+    return;
+  }
+
+  for (const version of versions) {
+    sh(`aws lambda delete-layer-version --layer-name ${shellQuote(layerName)} --version-number ${version}`);
+  }
+  console.log(`  ${layerName} versions deleted ✓`);
 }
 
 // ── Args ────────────────────────────────────────────────────────────────────
@@ -403,17 +554,13 @@ const SHOW_LAYERS = args.includes("--all");
 const VERBOSE = args.includes("--verbose");
 
 function readArgValue(flag) {
-  const equalsArg = args.find((arg) => arg.startsWith(`${flag}=`));
-  if (equalsArg) return equalsArg.slice(flag.length + 1);
-
-  const flagIndex = args.indexOf(flag);
-  if (flagIndex === -1) return undefined;
-  const value = args[flagIndex + 1];
-  return value && !value.startsWith("--") ? value : undefined;
+  return readArgValueFrom(args, flag);
 }
 
 const FN_FILTER = readArgValue("--function");
 const LAYER_FILTER = readArgValue("--layer");
+const DELETE_FUNCTION = readArgValue("--delete-function");
+const DELETE_LAYER = readArgValue("--delete-layer");
 const NO_ARGS = args.length === 0;
 
 if (DRY_RUN && args.includes("--deploy")) {
@@ -434,6 +581,8 @@ Usage:
   node deploy-lambda.js --commit --deploy  # commit then deploy
   node deploy-lambda.js --function NAME    # scope to one function
   node deploy-lambda.js --layer NAME       # scope to one layer
+  node deploy-lambda.js --delete-function NAME  # delete one Lambda function
+  node deploy-lambda.js --delete-layer NAME     # delete all versions of one layer
   node deploy-lambda.js --all              # include layers in diff check
 
 Options:
@@ -444,6 +593,8 @@ Options:
   --all       Include layers in diff (default: functions only)
   --function  Scope to a single Lambda function by logical ID or name
   --layer     Scope to a single layer by logical ID or name
+  --delete-function Delete one Lambda function by name
+  --delete-layer Delete all versions of one Lambda layer by name
   --verbose   Show download, unzip, and diff details
   --help      Show this help
 
@@ -458,6 +609,36 @@ Environment:
 // ── Main ────────────────────────────────────────────────────────────────────
 
 const config = loadDeployConfig();
+
+if (DELETE_FUNCTION || DELETE_LAYER) {
+  console.log("\n=== Delete ===\n");
+  if (DRY_RUN) {
+    if (DELETE_FUNCTION) console.log(`  Would delete function ${DELETE_FUNCTION}`);
+    if (DELETE_LAYER) console.log(`  Would delete all versions of layer ${DELETE_LAYER}`);
+    console.log("\nDry run complete.");
+    process.exit(0);
+  }
+
+  if (!ASSUME_YES && !args.includes("--deploy")) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      console.error("Refusing delete without confirmation in non-interactive mode. Use --deploy, --yes, or --dry-run.");
+      process.exit(1);
+    }
+    const deleteTargets = [DELETE_FUNCTION && `function ${DELETE_FUNCTION}`, DELETE_LAYER && `layer ${DELETE_LAYER}`]
+      .filter(Boolean)
+      .join(" and ");
+    const confirmed = await confirmPrompt(`\nDelete ${deleteTargets} from AWS? [y/N] `);
+    if (!confirmed) {
+      console.log("Delete canceled.");
+      process.exit(0);
+    }
+  }
+
+  if (DELETE_FUNCTION) deleteFunction(DELETE_FUNCTION);
+  if (DELETE_LAYER) deleteLayerVersions(DELETE_LAYER);
+  console.log("\nDelete complete ✓");
+  process.exit(0);
+}
 
 // Lambda functions
 console.log("\n=== Lambda Functions ===\n");
@@ -490,21 +671,27 @@ for (const name of fnKeys) {
       changedFns.push({ name, fn, diff });
     }
   } catch (e) {
-    console.log(`  ${fn.functionName}: Failed (${e.message.split("\n")[0]})`);
+    if (isResourceNotFound(e)) {
+      console.log(`  ${fn.functionName}: New function`);
+      changedFns.push({ name, fn, isNew: true });
+    } else {
+      console.log(`  ${fn.functionName}: Failed (${e.message.split("\n")[0]})`);
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-// Lambda layers (opt-in)
+const rawLayers = existsSync(LAYERS_YAML) ? parseLayerManifest(LAYERS_YAML) : {};
+const layers = {};
+for (const [name, info] of Object.entries(rawLayers)) {
+  layers[name] = { ...info, sourcePath: join(LAYER_SOURCE_ROOT, info.sourcePath) };
+}
+
+// Lambda layers (opt-in, plus missing layers referenced by changed functions)
 let changedLayers = [];
 if (SHOW_LAYERS || LAYER_FILTER) {
   console.log("\n=== Lambda Layers ===\n");
-  const rawLayers = parseLayerManifest(LAYERS_YAML);
-  const layers = {};
-  for (const [name, info] of Object.entries(rawLayers)) {
-    layers[name] = { ...info, sourcePath: join(LAYER_SOURCE_ROOT, info.sourcePath) };
-  }
   const layerKeys = LAYER_FILTER
     ? Object.keys(layers).filter((n) => layers[n].layerName === LAYER_FILTER || n === LAYER_FILTER)
     : Object.keys(layers);
@@ -531,6 +718,24 @@ if (SHOW_LAYERS || LAYER_FILTER) {
       console.log(`  ${layer.layerName}: Failed (${e.message.split("\n")[0]})`);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+}
+
+const changedLayerNames = new Set(changedLayers.map(({ layer }) => layer.layerName));
+for (const { fn } of changedFns) {
+  for (const layerArn of fn.layers || []) {
+    const referencedLayerName = layerNameFromArn(layerArn);
+    if (!referencedLayerName || changedLayerNames.has(referencedLayerName) || getLatestLayerVersion(referencedLayerName)) {
+      continue;
+    }
+
+    const layerEntry = Object.entries(layers).find(([, layer]) => layer.layerName === referencedLayerName);
+    if (layerEntry) {
+      const [name, layer] = layerEntry;
+      console.log(`  ${referencedLayerName}: New referenced layer`);
+      changedLayers.push({ name, layer, isNew: true });
+      changedLayerNames.add(referencedLayerName);
     }
   }
 }
@@ -590,7 +795,12 @@ if (!ASSUME_YES && !args.includes("--deploy")) {
 
 console.log("\n=== Deploying ===\n");
 
-for (const { fn } of changedFns) deployFunction(fn);
-for (const { layer } of changedLayers) deployLayer(layer, config.layerStrategy || "download");
+const publishedLayers = new Map();
+for (const { layer } of changedLayers) {
+  const layerVersionArn = deployLayer(layer, config.layerStrategy || "download");
+  if (layerVersionArn) publishedLayers.set(layer.layerName, layerVersionArn);
+}
+for (const { fn } of changedFns) deployFunction(fn, publishedLayers);
+replaceFunctionLayers(functions, publishedLayers);
 
 console.log("\nDeploy complete ✓");
