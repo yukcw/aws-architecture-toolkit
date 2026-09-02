@@ -57,8 +57,10 @@ function readArgValueFrom(argsList, flag) {
 }
 
 const EARLY_DRY_RUN = earlyArgs.includes("--dry-run");
+const EARLY_HELP = earlyArgs.includes("--help") || earlyArgs.includes("-h");
 const EARLY_DELETE_FUNCTION = readArgValueFrom(earlyArgs, "--delete-function");
 const EARLY_DELETE_LAYER = readArgValueFrom(earlyArgs, "--delete-layer");
+const EARLY_DELETE_REMOVED = earlyArgs.includes("--delete-removed");
 
 // ── AWS credential setup ────────────────────────────────────────────────────
 
@@ -88,7 +90,7 @@ function loadAwsEnv() {
     }
   }
 
-  if (EARLY_DRY_RUN && (EARLY_DELETE_FUNCTION || EARLY_DELETE_LAYER)) {
+  if (EARLY_HELP || (EARLY_DRY_RUN && (EARLY_DELETE_FUNCTION || EARLY_DELETE_LAYER) && !EARLY_DELETE_REMOVED)) {
     return env;
   }
 
@@ -361,6 +363,37 @@ function layerNameFromArn(layerArn) {
   return layerMarkerIndex >= 0 ? parts[layerMarkerIndex + 1] : null;
 }
 
+function awsTextList(command) {
+  const output = sh(`${command} --output text 2>/dev/null || true`);
+  return output.split(/\s+/).filter((value) => value && value !== "None");
+}
+
+function findRemovedFunctions(functions, config) {
+  const localFunctionNames = new Set(Object.values(functions).map(({ functionName }) => functionName));
+  const managedNames = new Set(config.managedFunctions || []);
+
+  for (const prefix of config.managedFunctionPrefixes || []) {
+    for (const functionName of awsTextList(`aws lambda list-functions --query "Functions[?starts_with(FunctionName, '${prefix}')].FunctionName"`)) {
+      managedNames.add(functionName);
+    }
+  }
+
+  return [...managedNames].filter((functionName) => !localFunctionNames.has(functionName));
+}
+
+function findRemovedLayers(layers, config) {
+  const localLayerNames = new Set(Object.values(layers).map(({ layerName }) => layerName));
+  const managedNames = new Set(config.managedLayers || []);
+
+  for (const prefix of config.managedLayerPrefixes || []) {
+    for (const layerName of awsTextList(`aws lambda list-layers --query "Layers[?starts_with(LayerName, '${prefix}')].LayerName"`)) {
+      managedNames.add(layerName);
+    }
+  }
+
+  return [...managedNames].filter((layerName) => !localLayerNames.has(layerName));
+}
+
 // ── Deploy ──────────────────────────────────────────────────────────────────
 
 function zipDir(sourceDir) {
@@ -583,6 +616,7 @@ Usage:
   node deploy-lambda.js --layer NAME       # scope to one layer
   node deploy-lambda.js --delete-function NAME  # delete one Lambda function
   node deploy-lambda.js --delete-layer NAME     # delete all versions of one layer
+  node deploy-lambda.js --delete-removed        # delete managed functions/layers absent from manifests
   node deploy-lambda.js --all              # include layers in diff check
 
 Options:
@@ -595,6 +629,7 @@ Options:
   --layer     Scope to a single layer by logical ID or name
   --delete-function Delete one Lambda function by name
   --delete-layer Delete all versions of one Lambda layer by name
+  --delete-removed Delete managed functions/layers absent from local manifests
   --verbose   Show download, unzip, and diff details
   --help      Show this help
 
@@ -688,6 +723,11 @@ for (const [name, info] of Object.entries(rawLayers)) {
   layers[name] = { ...info, sourcePath: join(LAYER_SOURCE_ROOT, info.sourcePath) };
 }
 
+const removedFunctions = args.includes("--delete-removed") ? findRemovedFunctions(functions, config) : [];
+const removedLayers = args.includes("--delete-removed") ? findRemovedLayers(layers, config) : [];
+for (const functionName of removedFunctions) console.log(`  ${functionName}: Removed function`);
+for (const layerName of removedLayers) console.log(`  ${layerName}: Removed layer`);
+
 // Lambda layers (opt-in, plus missing layers referenced by changed functions)
 let changedLayers = [];
 if (SHOW_LAYERS || LAYER_FILTER) {
@@ -744,8 +784,10 @@ for (const { fn } of changedFns) {
 console.log("\n=== Summary ===\n");
 console.log(`Functions changed: ${changedFns.length}`);
 console.log(`Layers changed: ${changedLayers.length}`);
+console.log(`Functions removed: ${removedFunctions.length}`);
+console.log(`Layers removed: ${removedLayers.length}`);
 
-if (!changedFns.length && !changedLayers.length) {
+if (!changedFns.length && !changedLayers.length && !removedFunctions.length && !removedLayers.length) {
   console.log("\nNo changes to deploy.");
   process.exit(0);
 }
@@ -802,5 +844,7 @@ for (const { layer } of changedLayers) {
 }
 for (const { fn } of changedFns) deployFunction(fn, publishedLayers);
 replaceFunctionLayers(functions, publishedLayers);
+for (const functionName of removedFunctions) deleteFunction(functionName);
+for (const layerName of removedLayers) deleteLayerVersions(layerName);
 
 console.log("\nDeploy complete ✓");
