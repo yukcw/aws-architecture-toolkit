@@ -743,6 +743,7 @@ for (const name of fnKeys) {
       if (fn.isUndeclared) {
         console.log(`  ${fn.functionName}: New function requires lambda.yaml configuration`);
         unconfiguredNewFunctions.push(fn.functionName);
+        changedFns.push({ name, fn, isNew: true });
       } else {
         console.log(`  ${fn.functionName}: New function`);
         changedFns.push({ name, fn, isNew: true });
@@ -831,11 +832,6 @@ console.log(`Layers removed: ${removedLayers.length}`);
 console.log(`Function source folders missing: ${missingFunctionSources.length}`);
 console.log(`Function source folders undeclared: ${undeclaredFunctionDirs.length}`);
 
-if (unconfiguredNewFunctions.length) {
-  console.error(`\nAdd ${unconfiguredNewFunctions.join(", ")} to aws-iac/lambda.yaml before creating in AWS.`);
-  process.exit(1);
-}
-
 if (missingFunctionSources.length && !args.includes("--delete-removed")) {
   console.error("\nUse --delete-removed to delete functions whose declared source folders were removed.");
   process.exit(1);
@@ -887,6 +883,11 @@ if (!ASSUME_YES && !args.includes("--deploy")) {
     console.log("Deploy canceled.");
     process.exit(0);
   }
+}
+
+if (unconfiguredNewFunctions.length) {
+  console.error(`\nCannot create ${unconfiguredNewFunctions.join(", ")}: add its Runtime, Handler, and Role to aws-iac/lambda.yaml.`);
+  process.exit(1);
 }
 
 console.log("\n=== Deploying ===\n");
