@@ -705,8 +705,14 @@ for (const [name, info] of Object.entries(rawFunctions)) {
 }
 const missingFunctionSources = Object.values(functions).filter(({ sourcePath }) => !existsSync(sourcePath));
 const undeclaredFunctionDirs = findUndeclaredFunctionDirs(functions);
-for (const { name } of undeclaredFunctionDirs) {
-  console.log(`  ${name}: Source folder is not declared in lambda.yaml`);
+for (const { name, sourcePath } of undeclaredFunctionDirs) {
+  console.log(`  ${name}: New source folder (not declared in lambda.yaml)`);
+  functions[`folder:${name}`] = {
+    functionName: name,
+    logicalId: null,
+    sourcePath,
+    isUndeclared: true,
+  };
 }
 const fnKeys = FN_FILTER
   ? Object.keys(functions).filter((n) => functions[n].functionName === FN_FILTER || n === FN_FILTER)
@@ -715,6 +721,7 @@ const fnKeys = FN_FILTER
     : Object.keys(functions);
 
 const changedFns = [];
+const unconfiguredNewFunctions = [];
 for (const name of fnKeys) {
   const fn = functions[name];
   if (!existsSync(fn.sourcePath)) {
@@ -733,8 +740,13 @@ for (const name of fnKeys) {
     }
   } catch (e) {
     if (isResourceNotFound(e)) {
-      console.log(`  ${fn.functionName}: New function`);
-      changedFns.push({ name, fn, isNew: true });
+      if (fn.isUndeclared) {
+        console.log(`  ${fn.functionName}: New function requires lambda.yaml configuration`);
+        unconfiguredNewFunctions.push(fn.functionName);
+      } else {
+        console.log(`  ${fn.functionName}: New function`);
+        changedFns.push({ name, fn, isNew: true });
+      }
     } else {
       console.log(`  ${fn.functionName}: Failed (${e.message.split("\n")[0]})`);
     }
@@ -749,8 +761,12 @@ for (const [name, info] of Object.entries(rawLayers)) {
   layers[name] = { ...info, sourcePath: join(LAYER_SOURCE_ROOT, info.sourcePath) };
 }
 
-const removedFunctions = args.includes("--delete-removed") ? findRemovedFunctions(functions, config) : [];
-const removedLayers = args.includes("--delete-removed") ? findRemovedLayers(layers, config) : [];
+const removedFunctions = args.includes("--delete-removed") && !LAYER_FILTER
+  ? findRemovedFunctions(functions, config).filter((functionName) => !FN_FILTER || functionName === FN_FILTER)
+  : [];
+const removedLayers = args.includes("--delete-removed") && !FN_FILTER
+  ? findRemovedLayers(layers, config).filter((layerName) => !LAYER_FILTER || layerName === LAYER_FILTER)
+  : [];
 for (const functionName of removedFunctions) console.log(`  ${functionName}: Removed function`);
 for (const layerName of removedLayers) console.log(`  ${layerName}: Removed layer`);
 
@@ -815,8 +831,8 @@ console.log(`Layers removed: ${removedLayers.length}`);
 console.log(`Function source folders missing: ${missingFunctionSources.length}`);
 console.log(`Function source folders undeclared: ${undeclaredFunctionDirs.length}`);
 
-if (undeclaredFunctionDirs.length) {
-  console.error("\nAdd each undeclared function to aws-iac/lambda.yaml before deployment.");
+if (unconfiguredNewFunctions.length) {
+  console.error(`\nAdd ${unconfiguredNewFunctions.join(", ")} to aws-iac/lambda.yaml before creating in AWS.`);
   process.exit(1);
 }
 
