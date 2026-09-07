@@ -24,7 +24,7 @@
  *   assume a role in that account.
  */
 
-import { readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { readFileSync, readdirSync, existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { execSync } from "child_process";
 import { tmpdir } from "os";
 import { dirname, join, relative, resolve } from "path";
@@ -43,6 +43,7 @@ const LAYERS_YAML = join(ROOT, "aws-iac/layers.yaml");
 const ENV_FILE = join(ROOT, ".env");
 const DEPLOY_CONFIG = join(ROOT, "deploy.config.json");
 const LAMBDA_SOURCE_ROOT = dirname(LAMBDA_YAML);
+const LAMBDA_FUNCTIONS_DIR = join(LAMBDA_SOURCE_ROOT, "lambda_functions");
 const LAYER_SOURCE_ROOT = dirname(LAYERS_YAML);
 const earlyArgs = process.argv.slice(2);
 
@@ -239,6 +240,18 @@ function listSourceFiles(dir) {
     .filter(Boolean);
 }
 
+function findUndeclaredFunctionDirs(functions) {
+  if (!existsSync(LAMBDA_FUNCTIONS_DIR)) return [];
+
+  const declaredPaths = new Set(
+    Object.values(functions).map(({ sourcePath }) => resolve(sourcePath))
+  );
+  return readdirSync(LAMBDA_FUNCTIONS_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({ name: entry.name, sourcePath: join(LAMBDA_FUNCTIONS_DIR, entry.name) }))
+    .filter(({ sourcePath }) => !declaredPaths.has(resolve(sourcePath)));
+}
+
 function diffDirs(localDir, awsDir) {
   const localFiles = new Map();
   for (const f of listSourceFiles(localDir)) localFiles.set(relative(localDir, f), f);
@@ -369,8 +382,16 @@ function awsTextList(command) {
 }
 
 function findRemovedFunctions(functions, config) {
-  const localFunctionNames = new Set(Object.values(functions).map(({ functionName }) => functionName));
+  const localFunctionNames = new Set(
+    Object.values(functions)
+      .filter(({ sourcePath }) => existsSync(sourcePath))
+      .map(({ functionName }) => functionName)
+  );
   const managedNames = new Set(config.managedFunctions || []);
+
+  for (const { functionName, sourcePath } of Object.values(functions)) {
+    if (!existsSync(sourcePath)) managedNames.add(functionName);
+  }
 
   for (const prefix of config.managedFunctionPrefixes || []) {
     for (const functionName of awsTextList(`aws lambda list-functions --query "Functions[?starts_with(FunctionName, '${prefix}')].FunctionName"`)) {
@@ -629,7 +650,7 @@ Options:
   --layer     Scope to a single layer by logical ID or name
   --delete-function Delete one Lambda function by name
   --delete-layer Delete all versions of one Lambda layer by name
-  --delete-removed Delete managed functions/layers absent from local manifests
+  --delete-removed Delete functions/layers absent from manifests or declared source folders
   --verbose   Show download, unzip, and diff details
   --help      Show this help
 
@@ -682,6 +703,11 @@ const functions = {};
 for (const [name, info] of Object.entries(rawFunctions)) {
   functions[name] = { ...info, sourcePath: join(LAMBDA_SOURCE_ROOT, info.sourcePath) };
 }
+const missingFunctionSources = Object.values(functions).filter(({ sourcePath }) => !existsSync(sourcePath));
+const undeclaredFunctionDirs = findUndeclaredFunctionDirs(functions);
+for (const { name } of undeclaredFunctionDirs) {
+  console.log(`  ${name}: Source folder is not declared in lambda.yaml`);
+}
 const fnKeys = FN_FILTER
   ? Object.keys(functions).filter((n) => functions[n].functionName === FN_FILTER || n === FN_FILTER)
   : LAYER_FILTER
@@ -692,7 +718,7 @@ const changedFns = [];
 for (const name of fnKeys) {
   const fn = functions[name];
   if (!existsSync(fn.sourcePath)) {
-    console.log(`  ${name}: Source not found`);
+    console.log(`  ${fn.functionName}: Source folder removed`);
     continue;
   }
 
@@ -786,6 +812,18 @@ console.log(`Functions changed: ${changedFns.length}`);
 console.log(`Layers changed: ${changedLayers.length}`);
 console.log(`Functions removed: ${removedFunctions.length}`);
 console.log(`Layers removed: ${removedLayers.length}`);
+console.log(`Function source folders missing: ${missingFunctionSources.length}`);
+console.log(`Function source folders undeclared: ${undeclaredFunctionDirs.length}`);
+
+if (undeclaredFunctionDirs.length) {
+  console.error("\nAdd each undeclared function to aws-iac/lambda.yaml before deployment.");
+  process.exit(1);
+}
+
+if (missingFunctionSources.length && !args.includes("--delete-removed")) {
+  console.error("\nUse --delete-removed to delete functions whose declared source folders were removed.");
+  process.exit(1);
+}
 
 if (!changedFns.length && !changedLayers.length && !removedFunctions.length && !removedLayers.length) {
   console.log("\nNo changes to deploy.");
