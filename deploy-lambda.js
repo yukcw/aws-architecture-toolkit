@@ -457,11 +457,76 @@ function withUpdatedLayerArns(fn, publishedLayers) {
   };
 }
 
+const MANAGED_BY_TAG_KEY = "aws-architecture-toolkit:managed-by";
+const MANAGED_BY_TAG_VALUE = "deploy-lambda";
+const FUNCTION_NAME_TAG_KEY = "aws-architecture-toolkit:function-name";
+const LAMBDA_BASIC_EXECUTION_POLICY = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole";
+
+function getRoleNameFromArn(roleArn) {
+  const match = roleArn?.match(/^arn:[^:]+:iam::\d+:role\/(?:.+\/)?([^/]+)$/);
+  return match?.[1] || null;
+}
+
+function getServiceRoleName(fn) {
+  return getRoleNameFromArn(fn.role) || `${fn.functionName}-role`;
+}
+
+function getIamRole(roleName) {
+  try {
+    return JSON.parse(sh(`aws iam get-role --role-name ${shellQuote(roleName)} --output json`)).Role;
+  } catch (error) {
+    if (isResourceNotFound(error) || /NoSuchEntity/.test(`${error?.stderr || ""}\n${error?.message || ""}`)) return null;
+    throw error;
+  }
+}
+
+function ensureFunctionServiceRole(fn) {
+  if (getRoleNameFromArn(fn.role) === null && fn.role?.startsWith("arn:")) return fn.role;
+
+  const roleName = getServiceRoleName(fn);
+  const existingRole = getIamRole(roleName);
+  if (existingRole) return existingRole.Arn;
+
+  console.log(`  Creating service role ${roleName}...`);
+  const trustPolicyPath = writeJsonTemp("lambda-trust-policy", {
+    Version: "2012-10-17",
+    Statement: [{ Effect: "Allow", Principal: { Service: "lambda.amazonaws.com" }, Action: "sts:AssumeRole" }],
+  });
+  try {
+    const role = JSON.parse(sh(
+      `aws iam create-role --role-name ${shellQuote(roleName)}` +
+      ` --assume-role-policy-document ${shellQuote(`file://${trustPolicyPath}`)}` +
+      ` --tags Key=${shellQuote(MANAGED_BY_TAG_KEY)},Value=${shellQuote(MANAGED_BY_TAG_VALUE)}` +
+      ` Key=${shellQuote(FUNCTION_NAME_TAG_KEY)},Value=${shellQuote(fn.functionName)} --output json`
+    )).Role;
+    sh(`aws iam attach-role-policy --role-name ${shellQuote(roleName)} --policy-arn ${shellQuote(LAMBDA_BASIC_EXECUTION_POLICY)}`);
+    return role.Arn;
+  } finally {
+    rmSync(trustPolicyPath, { force: true });
+  }
+}
+
+function ensureFunctionLogGroup(functionName) {
+  const logGroupName = `/aws/lambda/${functionName}`;
+  const existing = awsTextList(
+    `aws logs describe-log-groups --log-group-name-prefix ${shellQuote(logGroupName)} --query "logGroups[?logGroupName=='${logGroupName}'].logGroupName"`
+  );
+  if (existing.includes(logGroupName)) return;
+
+  console.log(`  Creating log group ${logGroupName}...`);
+  sh(
+    `aws logs create-log-group --log-group-name ${shellQuote(logGroupName)}` +
+    ` --tags ${shellQuote(`${MANAGED_BY_TAG_KEY}=${MANAGED_BY_TAG_VALUE},${FUNCTION_NAME_TAG_KEY}=${functionName}`)}`
+  );
+}
+
 function createFunction(fn, zipPath) {
+  const roleArn = ensureFunctionServiceRole(fn);
+  ensureFunctionLogGroup(fn.functionName);
   const args = [
     `--function-name ${shellQuote(fn.functionName)}`,
     `--runtime ${shellQuote(fn.runtime)}`,
-    `--role ${shellQuote(fn.role)}`,
+    `--role ${shellQuote(roleArn)}`,
     `--handler ${shellQuote(fn.handler)}`,
     `--zip-file ${shellQuote(`fileb://${zipPath}`)}`,
     "--publish",
@@ -575,9 +640,49 @@ function deleteFunction(functionName) {
   } catch (error) {
     if (isResourceNotFound(error)) {
       console.log(`  ${functionName}: Already deleted`);
-      return;
+    } else {
+      throw error;
     }
+  }
+
+  deleteManagedFunctionLogGroup(functionName);
+  deleteManagedFunctionServiceRole(functionName);
+}
+
+function hasManagedFunctionTags(tags, functionName) {
+  return tags?.some((tag) => tag.Key === MANAGED_BY_TAG_KEY && tag.Value === MANAGED_BY_TAG_VALUE) &&
+    tags.some((tag) => tag.Key === FUNCTION_NAME_TAG_KEY && tag.Value === functionName);
+}
+
+function deleteManagedFunctionLogGroup(functionName) {
+  const logGroupName = `/aws/lambda/${functionName}`;
+  let tags;
+  try {
+    tags = JSON.parse(sh(`aws logs list-tags-log-group --log-group-name ${shellQuote(logGroupName)} --output json`)).tags;
+  } catch (error) {
+    if (isResourceNotFound(error)) return;
     throw error;
+  }
+  if (!hasManagedFunctionTags(Object.entries(tags || {}).map(([Key, Value]) => ({ Key, Value })), functionName)) return;
+
+  sh(`aws logs delete-log-group --log-group-name ${shellQuote(logGroupName)}`);
+  console.log(`  ${logGroupName} deleted ✓`);
+}
+
+function deleteManagedFunctionServiceRole(functionName) {
+  const roleNames = awsTextList('aws iam list-roles --query "Roles[].RoleName"');
+  for (const roleName of roleNames) {
+    const tags = JSON.parse(sh(`aws iam list-role-tags --role-name ${shellQuote(roleName)} --output json`)).Tags;
+    if (!hasManagedFunctionTags(tags, functionName)) continue;
+
+    for (const policyArn of awsTextList(`aws iam list-attached-role-policies --role-name ${shellQuote(roleName)} --query "AttachedPolicies[].PolicyArn"`)) {
+      sh(`aws iam detach-role-policy --role-name ${shellQuote(roleName)} --policy-arn ${shellQuote(policyArn)}`);
+    }
+    for (const policyName of awsTextList(`aws iam list-role-policies --role-name ${shellQuote(roleName)} --query "PolicyNames[]"`)) {
+      sh(`aws iam delete-role-policy --role-name ${shellQuote(roleName)} --policy-name ${shellQuote(policyName)}`);
+    }
+    sh(`aws iam delete-role --role-name ${shellQuote(roleName)}`);
+    console.log(`  ${roleName} service role deleted ✓`);
   }
 }
 

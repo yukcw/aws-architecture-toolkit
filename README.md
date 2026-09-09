@@ -70,4 +70,6 @@ node tools/aws-architecture/merge.js
 node tools/aws-architecture/deploy-lambda.js --dry-run
 ```
 
+When deployment creates a function that has no existing IAM role, it creates a `${functionName}-role` service role with the AWS managed `AWSLambdaBasicExecutionRole` policy and a `/aws/lambda/${functionName}` log group. The toolkit tags these resources and removes only tagged resources when that function is deleted with `--delete-function` or `--delete-removed`; pre-existing roles and log groups are never removed.
+
 See [CLAUDE.md](CLAUDE.md) for command behavior and credential precedence.
