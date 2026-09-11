@@ -1,0 +1,15 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Example EventBridge Scheduler manifest
+
+Resources:
+  ExampleSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: "example-schedule"
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      ScheduleExpression: "rate(5 minutes)"
+      State: "DISABLED"
+      Target:
+        Arn: "arn:aws:lambda:ap-southeast-1:123456789012:function:example-handler"
+        RoleArn: "arn:aws:iam::123456789012:role/example-scheduler-role"

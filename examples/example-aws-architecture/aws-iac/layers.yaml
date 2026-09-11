@@ -1,0 +1,12 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Example Lambda layer manifest
+
+Resources:
+  ExampleDependencies:
+    Type: AWS::Lambda::LayerVersion
+    Metadata:
+      SourcePath: lambda_layers/example-dependencies
+    Properties:
+      LayerName: "example-dependencies"
+      CompatibleRuntimes:
+        - "nodejs22.x"

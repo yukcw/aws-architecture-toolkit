@@ -1,0 +1,6 @@
+{
+  "templatesDir": "aws-iac",
+  "outputFile": "merged.yaml",
+  "description": "Example AWS architecture",
+  "templateFiles": ["lambda.yaml", "layers.yaml", "sqs.yaml", "scheduler.yaml"]
+}

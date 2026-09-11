@@ -1,0 +1,25 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Example Lambda function manifest
+
+Parameters:
+  CodeBucket:
+    Type: String
+  CodePrefix:
+    Type: String
+    Default: lambda-functions
+
+Resources:
+  ExampleHandler:
+    Type: AWS::Lambda::Function
+    Metadata:
+      SourcePath: lambda_functions/example-handler
+    Properties:
+      FunctionName: "example-handler"
+      Runtime: "nodejs22.x"
+      Handler: "index.handler"
+      MemorySize: 128
+      Timeout: 30
+      Role: "arn:aws:iam::123456789012:role/example-handler-role"
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Sub ${CodePrefix}/example-handler.zip

@@ -29,6 +29,8 @@ acme-aws-architecture/
 		aws-architecture/   # Git submodule
 ```
 
+For a compact, sanitized reference layout with dummy Lambda, layer, SQS, and EventBridge Scheduler resources, see [examples/example-aws-architecture](examples/example-aws-architecture/README.md). Do not copy its placeholder AWS account IDs or resource names into a deployed project.
+
 Clone users initialize the toolkit with:
 
 ```bash
@@ -48,6 +50,7 @@ From the consuming project root:
 ```bash
 node tools/aws-architecture/sync-from-aws.js --dry-run
 node tools/aws-architecture/sync-from-aws.js
+node tools/aws-architecture/sync-from-aws.js --type scheduler
 ```
 
 When installed at `tools/aws-architecture`, commands automatically use the project root (`../..` from the submodule). Set `AWS_ARCHITECTURE_ROOT` only when the submodule is installed elsewhere. The toolkit's `.gitignore` protects `.env` and `node_modules`; add those entries to the consuming project's existing `.gitignore` instead of replacing it. Track `aws-iac/` and the generated templates in the consuming project because they describe that project's account.
@@ -61,6 +64,27 @@ AWS_REGION=ap-southeast-1
 
 Or use the `SITE_AWS_*` variables in the copied `.env.example` and [CLAUDE.md](CLAUDE.md). The AWS CLI must be installed and authenticated. Run the dry run before every first sync or credential change.
 
+## GitLab CI/CD for Lambda deployments
+
+Projects that deploy Lambda code with this toolkit can copy the [GitLab CI/CD example](examples/example-aws-architecture/.gitlab-ci.yml) into the consuming project's root after adding the submodule:
+
+```bash
+cp tools/aws-architecture/examples/example-aws-architecture/.gitlab-ci.yml .gitlab-ci.yml
+```
+
+The pipeline checks out `tools/aws-architecture` as a submodule, compares local source against AWS for merge requests, and deploys detected function and layer changes from the default branch. The example stays under `examples/` so GitLab does not execute it in this toolkit repository.
+
+For a private toolkit repository, allow the consuming project's `CI_JOB_TOKEN` to read this project in GitLab's job-token allowlist, or configure the runner with a deploy token that can clone the submodule.
+
+Configure these protected, masked CI/CD variables in GitLab; do not commit a production `.env` file:
+
+- `SITE_AWS_ACCESS_KEY_ID`
+- `SITE_AWS_SECRET_ACCESS_KEY`
+- `SITE_AWS_SESSION_TOKEN` when using temporary credentials
+- `SITE_AWS_REGION` (or set `AWS_REGION` in the pipeline)
+
+For cross-account deployment, use source-account `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN` variables together with `SITE_AWS_ACCOUNT_ID` and `SITE_AWS_ROLE_NAME` (or `SITE_AWS_ROLE_ARN`). The GitLab identity needs the Lambda, layer, CloudWatch Logs, and IAM permissions required by the selected manifests. The initial deploy may create a missing Lambda service role and log group as described below.
+
 ## Optional merge and deployment
 
 Only projects that need these workflows create their own `merge.config.json` and `deploy.config.json`. These files remain outside the submodule because they contain project and account choices.
@@ -71,5 +95,7 @@ node tools/aws-architecture/deploy-lambda.js --dry-run
 ```
 
 When deployment creates a function that has no existing IAM role, it creates a `${functionName}-role` service role with the AWS managed `AWSLambdaBasicExecutionRole` policy and a `/aws/lambda/${functionName}` log group. The toolkit tags these resources and removes only tagged resources when that function is deleted with `--delete-function` or `--delete-removed`; pre-existing roles and log groups are never removed.
+
+SQS queues are synchronized to `aws-iac/sqs.yaml`; SNS topics remain in `aws-iac/messaging.yaml`. EventBridge Scheduler schedules are synchronized to `aws-iac/scheduler.yaml`.
 
 See [CLAUDE.md](CLAUDE.md) for command behavior and credential precedence.

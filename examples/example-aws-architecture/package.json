@@ -1,0 +1,10 @@
+{
+  "name": "sample-aws-architecture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node tools/aws-architecture/sync-from-aws.js",
+    "merge": "node tools/aws-architecture/merge.js",
+    "deploy": "node tools/aws-architecture/deploy-lambda.js"
+  }
+}

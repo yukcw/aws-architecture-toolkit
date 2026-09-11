@@ -14,6 +14,7 @@
  *   node sync-from-aws.js --type sqs         # sync only SQS queues
  *   node sync-from-aws.js --type sns         # sync only SNS topics
  *   node sync-from-aws.js --type apigateway  # sync only API Gateway
+ *   node sync-from-aws.js --type scheduler   # sync only EventBridge Scheduler schedules
  *   node sync-from-aws.js --type iot         # sync only IoT Core rules
  *   node sync-from-aws.js --dry-run          # show what would change (no write)
  *   node sync-from-aws.js --help
@@ -337,6 +338,30 @@ function fetchAPIGateway() {
   });
 }
 
+function fetchEventBridgeSchedules() {
+  console.log("  Fetching EventBridge Scheduler schedules...");
+  const schedules = awsJson("scheduler list-schedules --query 'Schedules[].{Name:Name,GroupName:GroupName}'");
+
+  return (schedules || []).map(({ Name: name, GroupName: groupName }) => {
+    const schedule = awsJson(
+      `scheduler get-schedule --name "${name}" --group-name "${groupName}"`
+    );
+    return {
+      logicalId: toLogicalId(`${groupName}-${name}`),
+      name,
+      groupName,
+      description: schedule.Description || "",
+      flexibleTimeWindow: schedule.FlexibleTimeWindow,
+      scheduleExpression: schedule.ScheduleExpression,
+      scheduleExpressionTimezone: schedule.ScheduleExpressionTimezone,
+      startDate: schedule.StartDate,
+      endDate: schedule.EndDate,
+      state: schedule.State,
+      target: schedule.Target,
+    };
+  });
+}
+
 function fetchIoTTopicRules() {
   console.log("  Fetching IoT Core topic rules...");
   const rules = awsJson("iot list-topic-rules --query 'rules[].ruleName'");
@@ -652,6 +677,48 @@ ${outputs}
 `;
 }
 
+function generateSchedulerYaml(schedules) {
+  const renderTarget = (target) => {
+    const properties = [
+      `        Arn: "${target.Arn}"`,
+      `        RoleArn: "${target.RoleArn}"`,
+    ];
+    if (target.Input !== undefined) properties.push(`        Input: ${JSON.stringify(target.Input)}`);
+    if (target.DeadLetterConfig?.Arn) properties.push(`        DeadLetterConfig:\n          Arn: "${target.DeadLetterConfig.Arn}"`);
+    if (target.RetryPolicy) {
+      const retryPolicy = Object.entries(target.RetryPolicy)
+        .map(([key, value]) => `          ${key}: ${value}`)
+        .join("\n");
+      properties.push(`        RetryPolicy:\n${retryPolicy}`);
+    }
+    return properties.join("\n");
+  };
+
+  const resources = schedules
+    .map(
+      (schedule) => `
+  ${schedule.logicalId}:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: "${schedule.name}"
+      GroupName: "${schedule.groupName}"
+      FlexibleTimeWindow:
+        Mode: "${schedule.flexibleTimeWindow?.Mode || "OFF"}"${schedule.flexibleTimeWindow?.MaximumWindowInMinutes ? `\n        MaximumWindowInMinutes: ${schedule.flexibleTimeWindow.MaximumWindowInMinutes}` : ""}
+      ScheduleExpression: ${JSON.stringify(schedule.scheduleExpression)}${schedule.scheduleExpressionTimezone ? `\n      ScheduleExpressionTimezone: "${schedule.scheduleExpressionTimezone}"` : ""}${schedule.startDate ? `\n      StartDate: "${schedule.startDate}"` : ""}${schedule.endDate ? `\n      EndDate: "${schedule.endDate}"` : ""}${schedule.description ? `\n      Description: ${JSON.stringify(schedule.description)}` : ""}
+      State: "${schedule.state}"
+      Target:
+${renderTarget(schedule.target)}`
+    )
+    .join("\n");
+
+  return `AWSTemplateFormatVersion: '2010-09-09'
+Description: EventBridge Scheduler schedules
+
+Resources:
+${resources}
+`;
+}
+
 function generateIoTCoreYaml(rules) {
   const actionKeyMap = {
     lambda: "Lambda",
@@ -744,9 +811,10 @@ const SYNC_TYPES = {
   dynamodb: { file: "dynamodb.yaml", fetch: fetchDynamoDBTables, generate: generateDynamoDBYaml },
   ec2: { file: "compute.yaml", fetch: fetchEC2Instances, generate: generateEC2Yaml },
   lambda: { file: "lambda.yaml", fetch: fetchLambdaFunctions, generate: generateLambdaYaml },
-  sqs: { file: "messaging.yaml", fetch: fetchSQSQueues, generate: generateSQSYaml },
+  sqs: { file: "sqs.yaml", fetch: fetchSQSQueues, generate: generateSQSYaml },
   sns: { file: "messaging.yaml", fetch: fetchSNSTopics, generate: generateSNSYaml },
   apigateway: { file: "api-gateway.yaml", fetch: fetchAPIGateway, generate: generateAPIGatewayYaml },
+  scheduler: { file: "scheduler.yaml", fetch: fetchEventBridgeSchedules, generate: generateSchedulerYaml },
   iot: { file: "iot.yaml", fetch: fetchIoTTopicRules, generate: generateIoTCoreYaml },
 };
 
@@ -763,6 +831,7 @@ Usage:
   node sync-from-aws.js --type sqs         # sync only SQS queues
   node sync-from-aws.js --type sns         # sync only SNS topics
   node sync-from-aws.js --type apigateway  # sync only API Gateway
+  node sync-from-aws.js --type scheduler   # sync only EventBridge Scheduler schedules
   node sync-from-aws.js --type iot         # sync only IoT Core rules
   node sync-from-aws.js --dry-run          # show what would change (no write)
   node sync-from-aws.js --ec2-name-prefix PUDU

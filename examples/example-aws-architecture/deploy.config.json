@@ -1,0 +1,5 @@
+{
+  "s3Bucket": "example-account-lambda-code",
+  "s3Prefix": "lambda-functions",
+  "layerStrategy": "local"
+}

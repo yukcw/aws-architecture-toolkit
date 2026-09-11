@@ -1,0 +1,9 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Example SQS queue manifest
+
+Resources:
+  ExampleWorkQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: "example-work-queue"
+      VisibilityTimeout: 30
