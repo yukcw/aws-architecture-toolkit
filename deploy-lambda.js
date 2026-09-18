@@ -553,16 +553,21 @@ function createFunction(fn, zipPath) {
 function deployFunction(fn, publishedLayers = new Map()) {
   const deployFn = withUpdatedLayerArns(fn, publishedLayers);
   console.log(`  Deploying ${fn.functionName}...`);
-  const zipPath = packageFunction(deployFn);
+  const distPath = join(deployFn.sourcePath, "dist");
+  const shouldCleanupDist = !existsSync(distPath);
+  let zipPath;
   try {
+    zipPath = packageFunction(deployFn);
     sh(
       `aws lambda update-function-code --function-name "${deployFn.functionName}" --zip-file "fileb://${zipPath}" --publish`
     );
   } catch (error) {
     if (!isResourceNotFound(error)) throw error;
     createFunction(deployFn, zipPath);
+  } finally {
+    if (zipPath?.startsWith(tmpdir())) rmSync(zipPath, { force: true });
+    if (shouldCleanupDist) rmSync(distPath, { recursive: true, force: true });
   }
-  if (zipPath.startsWith(tmpdir())) rmSync(zipPath, { force: true });
   console.log(`  ${fn.functionName} deployed ✓`);
 }
 

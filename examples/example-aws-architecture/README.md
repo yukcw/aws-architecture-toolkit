@@ -16,16 +16,17 @@ example-aws-architecture/
     scheduler.yaml
     lambda_functions/example-handler/index.js
     lambda_layers/example-dependencies/nodejs/package.json
-  .gitlab-ci.yml                 # copy to the consuming project root to enable CI/CD
+  .github/workflows/lambda-deploy.yml  # copy to the consuming project to enable CI/CD
   tools/aws-architecture/       # Git submodule, added by the consuming project
 ```
 
 Create a real project, add the submodule, and then adapt the placeholder manifests to its AWS account:
 
 ```bash
-git submodule add https://gitlab.com/ccn-cloud-and-app/aws-architecture-toolkit.git tools/aws-architecture
+git submodule add https://github.com/ccn-cloud-and-app/aws-architecture-toolkit.git tools/aws-architecture
 cp .env.example .env
-cp tools/aws-architecture/examples/example-aws-architecture/.gitlab-ci.yml .gitlab-ci.yml
+mkdir -p .github/workflows
+cp tools/aws-architecture/examples/example-aws-architecture/.github/workflows/lambda-deploy.yml .github/workflows/lambda-deploy.yml
 npm run sync -- --dry-run
 ```
 

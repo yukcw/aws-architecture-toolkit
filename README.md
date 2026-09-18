@@ -4,13 +4,13 @@ Reusable AWS architecture sync, template merge, and Lambda/layer deployment util
 
 ## Add to a project
 
-After this toolkit's initial commit has been pushed to GitLab, create a dedicated architecture repository for a project. This example uses `acme-aws-architecture`:
+After this toolkit's initial commit has been pushed to GitHub, create a dedicated architecture repository for a project. This example uses `acme-aws-architecture`:
 
 ```bash
 mkdir acme-aws-architecture
 cd acme-aws-architecture
 git init
-git submodule add https://gitlab.com/ccn-cloud-and-app/aws-architecture-toolkit.git tools/aws-architecture
+git submodule add https://github.com/ccn-cloud-and-app/aws-architecture-toolkit.git tools/aws-architecture
 mkdir -p aws-iac
 cp tools/aws-architecture/.env.example .env
 ```
@@ -62,28 +62,26 @@ AWS_PROFILE=my-account
 AWS_REGION=ap-southeast-1
 ```
 
-Or use the `SITE_AWS_*` variables in the copied `.env.example` and [CLAUDE.md](CLAUDE.md). The AWS CLI must be installed and authenticated. Run the dry run before every first sync or credential change.
+Or use the `SITE_AWS_*` variables in the copied `.env.example` and [AGENTS.md](AGENTS.md). The AWS CLI must be installed and authenticated. Run the dry run before every first sync or credential change.
 
-## GitLab CI/CD for Lambda deployments
+## GitHub Actions for Lambda deployments
 
-Projects that deploy Lambda code with this toolkit can copy the [GitLab CI/CD example](examples/example-aws-architecture/.gitlab-ci.yml) into the consuming project's root after adding the submodule:
+Projects that deploy Lambda code with this toolkit can copy the [GitHub Actions example](examples/example-aws-architecture/.github/workflows/lambda-deploy.yml) into the consuming project's `.github/workflows/` directory after adding the submodule:
 
 ```bash
-cp tools/aws-architecture/examples/example-aws-architecture/.gitlab-ci.yml .gitlab-ci.yml
+mkdir -p .github/workflows
+cp tools/aws-architecture/examples/example-aws-architecture/.github/workflows/lambda-deploy.yml .github/workflows/lambda-deploy.yml
 ```
 
-The pipeline checks out `tools/aws-architecture` as a submodule, compares local source against AWS for merge requests, and deploys detected function and layer changes from the default branch. The example stays under `examples/` so GitLab does not execute it in this toolkit repository.
+The workflow checks out `tools/aws-architecture` recursively, compares local source against AWS for pull requests, and deploys detected function and layer changes after a push to the default branch. It only runs when Lambda, layer, deployment configuration, or toolkit files change.
 
-For a private toolkit repository, allow the consuming project's `CI_JOB_TOKEN` to read this project in GitLab's job-token allowlist, or configure the runner with a deploy token that can clone the submodule.
+Configure GitHub Actions secrets using AWS IAM OIDC roles; do not commit a production `.env` file:
 
-Configure these protected, masked CI/CD variables in GitLab; do not commit a production `.env` file:
+- `AWS_VERIFY_ROLE_ARN`: read-only role used by pull request checks
+- `AWS_DEPLOY_ROLE_ARN`: deployment role used by the default branch
+- `SUBMODULE_TOKEN`: optional fine-grained token that can read a private toolkit submodule; omit it when `github.token` has access
 
-- `SITE_AWS_ACCESS_KEY_ID`
-- `SITE_AWS_SECRET_ACCESS_KEY`
-- `SITE_AWS_SESSION_TOKEN` when using temporary credentials
-- `SITE_AWS_REGION` (or set `AWS_REGION` in the pipeline)
-
-For cross-account deployment, use source-account `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN` variables together with `SITE_AWS_ACCOUNT_ID` and `SITE_AWS_ROLE_NAME` (or `SITE_AWS_ROLE_ARN`). The GitLab identity needs the Lambda, layer, CloudWatch Logs, and IAM permissions required by the selected manifests. The initial deploy may create a missing Lambda service role and log group as described below.
+The IAM trust policy should allow the consuming repository's GitHub Actions OIDC provider. Grant the verify role read-only Lambda, layer, CloudWatch Logs, and IAM permissions, and grant the deploy role the permissions required by the selected manifests. The initial deploy may create a missing Lambda service role and log group as described below.
 
 ## Optional merge and deployment
 
@@ -98,4 +96,4 @@ When deployment creates a function that has no existing IAM role, it creates a `
 
 SQS queues are synchronized to `aws-iac/sqs.yaml`; SNS topics remain in `aws-iac/messaging.yaml`. EventBridge Scheduler schedules are synchronized to `aws-iac/scheduler.yaml`.
 
-See [CLAUDE.md](CLAUDE.md) for command behavior and credential precedence.
+See [AGENTS.md](AGENTS.md) for command behavior and credential precedence.

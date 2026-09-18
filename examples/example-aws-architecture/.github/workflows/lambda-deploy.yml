@@ -1,0 +1,77 @@
+name: Lambda deployment
+
+on:
+  pull_request:
+    paths:
+      - aws-iac/lambda.yaml
+      - aws-iac/layers.yaml
+      - aws-iac/lambda_functions/**/*
+      - aws-iac/lambda_layers/**/*
+      - deploy.config.json
+      - tools/aws-architecture/**/*
+  push:
+    paths:
+      - aws-iac/lambda.yaml
+      - aws-iac/layers.yaml
+      - aws-iac/lambda_functions/**/*
+      - aws-iac/lambda_layers/**/*
+      - deploy.config.json
+      - tools/aws-architecture/**/*
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-southeast-1
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository and toolkit submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_VERIFY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-lambda-verify
+
+      - name: Compare Lambda code with AWS
+        run: node tools/aws-architecture/deploy-lambda.js --dry-run --all
+
+  deploy:
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository and toolkit submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-lambda-deploy
+
+      - name: Deploy Lambda functions and layers
+        run: node tools/aws-architecture/deploy-lambda.js --deploy --all
