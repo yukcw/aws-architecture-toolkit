@@ -105,9 +105,10 @@ function loadAwsEnv() {
     const externalIdArg = env.SITE_AWS_EXTERNAL_ID
       ? ` --external-id "${env.SITE_AWS_EXTERNAL_ID}"`
       : "";
+    const profileArg = env.AWS_PROFILE ? ` --profile "${env.AWS_PROFILE}"` : "";
 
     const assumeCmd =
-      `aws sts assume-role --role-arn "${roleArn}"` +
+      `aws sts assume-role${profileArg} --role-arn "${roleArn}"` +
       ` --role-session-name "${sessionName}"` +
       ` --duration-seconds ${duration}` +
       `${externalIdArg} --output json 2>/dev/null`;
@@ -424,6 +425,16 @@ function zipDir(sourceDir) {
 }
 
 function packageFunction(fn) {
+  const packageScriptPath = join(fn.sourcePath, "package-function.mjs");
+  if (existsSync(packageScriptPath)) {
+    sh(`${shellQuote(process.execPath)} ${shellQuote(packageScriptPath)}`);
+    const artifactPath = sh(`find "${join(fn.sourcePath, "dist")}" -maxdepth 1 -type f -name "*.zip" -print | head -n 1`);
+    if (!artifactPath) {
+      throw new Error(`Expected package-function.mjs to create a zip artifact under ${join(fn.sourcePath, "dist")}`);
+    }
+    return artifactPath;
+  }
+
   const packageJsonPath = join(fn.sourcePath, "package.json");
   if (!existsSync(packageJsonPath)) return zipDir(fn.sourcePath);
 
@@ -436,6 +447,13 @@ function packageFunction(fn) {
     throw new Error(`Expected package:function to create a zip artifact under ${join(fn.sourcePath, "dist")}`);
   }
   return artifactPath;
+}
+
+function extractLocalFunctionCode(fn, targetDir) {
+  const zipPath = packageFunction(fn);
+  mkdirSync(targetDir, { recursive: true });
+  sh(`unzip -qo "${zipPath}" -d "${targetDir}"`);
+  if (zipPath.startsWith(tmpdir())) rmSync(zipPath, { force: true });
 }
 
 function writeJsonTemp(prefix, value) {
@@ -840,12 +858,14 @@ for (const name of fnKeys) {
   }
 
   const tmpDir = join(tmpdir(), `aws-${name}-${randomUUID()}`);
+  const localTmpDir = join(tmpdir(), `local-${name}-${randomUUID()}`);
   try {
     downloadLambdaCode(fn.functionName, tmpDir);
-    const diff = diffDirs(fn.sourcePath, tmpDir);
+    extractLocalFunctionCode(fn, localTmpDir);
+    const diff = diffDirs(localTmpDir, tmpDir);
     console.log(diffSummary(fn.functionName, diff));
     if (diff.added.length || diff.removed.length || diff.modified.length) {
-      printLineDiffs(fn.functionName, diff, fn.sourcePath, tmpDir);
+      printLineDiffs(fn.functionName, diff, localTmpDir, tmpDir);
       changedFns.push({ name, fn, diff });
     }
   } catch (e) {
@@ -863,6 +883,7 @@ for (const name of fnKeys) {
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(localTmpDir, { recursive: true, force: true });
   }
 }
 
