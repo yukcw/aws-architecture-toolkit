@@ -96,4 +96,7 @@ When deployment creates a function that has no existing IAM role, it creates a `
 
 SQS queues are synchronized to `aws-iac/sqs.yaml`; SNS topics remain in `aws-iac/messaging.yaml`. EventBridge Scheduler schedules are synchronized to `aws-iac/scheduler.yaml`.
 
-See [AGENTS.md](AGENTS.md) for command behavior and credential precedence.
+See [repository context](docs/REPOSITORY_CONTEXT.md) for command behavior,
+credential precedence, toolkit ownership boundaries, and task routes. Human
+contributors and coding agents also follow the shared
+[engineering standards](docs/ENGINEERING_STANDARDS.md) and [AGENTS.md](AGENTS.md).
