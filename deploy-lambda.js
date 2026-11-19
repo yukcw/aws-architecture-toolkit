@@ -84,7 +84,7 @@ function loadAwsEnv() {
     return { key: m[1], value };
   };
 
-  if (existsSync(ENV_FILE)) {
+  if (env.AWS_ARCHITECTURE_SKIP_ENV_FILE !== "1" && existsSync(ENV_FILE)) {
     for (const line of readFileSync(ENV_FILE, "utf8").split("\n")) {
       const parsed = parseEnvLine(line);
       if (parsed && env[parsed.key] == null) env[parsed.key] = parsed.value;
